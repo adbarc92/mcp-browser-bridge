@@ -30,7 +30,7 @@
     "model-context-protocol"
   ],
   "author": "adbarc92",
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/adbarc92/mcp-browser-bridge.git"
