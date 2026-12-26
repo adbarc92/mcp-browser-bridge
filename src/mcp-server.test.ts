@@ -1,7 +1,9 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpServer } from "./mcp-server.js";
-import type { BridgeWebSocketServer } from "./ws-server.js";
+import { BridgeWebSocketServer } from "./ws-server.js";
 
 function mockWs(overrides: Partial<BridgeWebSocketServer> = {}): BridgeWebSocketServer {
   return {
@@ -216,5 +218,230 @@ describe("createMcpServer", () => {
         35000
       );
     });
+
+    it.each([0, -1, -10_000])("uses the default for non-positive timeout %d", async (timeout) => {
+      await getTools(mcp).browser_wait_for.handler({ selector: ".loaded", timeout });
+
+      expect(ws.send).toHaveBeenCalledWith(
+        "browser.waitFor",
+        { selector: ".loaded", tabId: undefined, timeout: 30000 },
+        35000
+      );
+    });
+
+    it("caps a huge timeout so neither side's setTimeout overflows", async () => {
+      await getTools(mcp).browser_wait_for.handler({ selector: ".loaded", timeout: 1e12 });
+
+      const maxDelay = 2 ** 31 - 1;
+      expect(ws.send).toHaveBeenCalledWith(
+        "browser.waitFor",
+        { selector: ".loaded", tabId: undefined, timeout: maxDelay - 5000 },
+        maxDelay
+      );
+    });
+  });
+
+  describe("unexpected extension results", () => {
+    it.each([
+      ["null", null],
+      ["an empty object", {}],
+      ["a missing mimeType", { data: "aGVsbG8=" }],
+    ])("reports a screenshot result of %s as an error", async (_name, value) => {
+      const server = createMcpServer(mockWs({ send: vi.fn().mockResolvedValue(value) }));
+
+      const result = await getTools(server).browser_screenshot.handler({});
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].type).toBe("text");
+      expect(result.content[0].text).toContain("Screenshot failed");
+    });
+
+    it("renders missing page content as empty rather than 'undefined'", async () => {
+      const server = createMcpServer(mockWs({
+        send: vi.fn().mockResolvedValue({ url: "https://example.com", title: "Icon" }),
+      }));
+
+      const result = await getTools(server).browser_get_content.handler({ selector: "svg" });
+
+      expect(result.isError).toBe(false);
+      expect(result.content[0].text).toBe("URL: https://example.com\nTitle: Icon\n\n");
+    });
+
+    it("reports a failed status check as an error", async () => {
+      const server = createMcpServer(mockWs({
+        send: vi.fn().mockRejectedValue({ code: -32001, message: "Extension disconnected" }),
+      }));
+
+      const result = await getTools(server).browser_status.handler({});
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("Extension disconnected");
+    });
+  });
+});
+
+// Drives the server through a real MCP client, so argument validation and result schemas apply.
+describe("MCP client integration", () => {
+  const open: Array<{ close(): Promise<void> }> = [];
+
+  async function connect(ws: BridgeWebSocketServer): Promise<Client> {
+    const server = createMcpServer(ws);
+    const client = new Client({ name: "test-client", version: "0.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    open.push(client, server);
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    return client;
+  }
+
+  afterEach(async () => {
+    await Promise.all(open.splice(0).map((c) => c.close()));
+  });
+
+  // The SDK may report a bad call as a protocol error or as an `isError` result depending on
+  // its version. Either is a refusal; what matters is that it isn't accepted.
+  async function refusal(client: Client, name: string, args: Record<string, unknown>): Promise<string> {
+    try {
+      const result: any = await client.callTool({ name, arguments: args });
+      return result.isError ? result.content[0].text : "ACCEPTED";
+    } catch (err: any) {
+      return err.message;
+    }
+  }
+
+  const VALID_CALLS: Array<[string, Record<string, unknown>]> = [
+    ["browser_navigate", { url: "https://example.com" }],
+    ["browser_screenshot", {}],
+    ["browser_evaluate", { expression: "1" }],
+    ["browser_click", { selector: "#a" }],
+    ["browser_fill", { selector: "#a", value: "" }],
+    ["browser_get_content", {}],
+    ["browser_get_tabs", {}],
+    ["browser_get_console", {}],
+    ["browser_wait_for", { selector: "#a" }],
+    ["browser_send_message", { type: "x" }],
+  ];
+
+  it.each(VALID_CALLS)("%s returns an actionable error when disconnected", async (name, args) => {
+    const client = await connect(new BridgeWebSocketServer()); // never started: no sockets
+
+    const result: any = await client.callTool({ name, arguments: args });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("No Chrome extension connected");
+  });
+
+  it("browser_status reports disconnection as a normal result", async () => {
+    const client = await connect(new BridgeWebSocketServer());
+
+    const result: any = await client.callTool({ name: "browser_status", arguments: {} });
+
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(result.content[0].text).connected).toBe(false);
+  });
+
+  it.each<[string, Record<string, unknown>, string]>([
+    ["browser_navigate", {}, "url"],
+    ["browser_navigate", { url: 42 }, "url"],
+    ["browser_navigate", { url: "https://example.com", tabId: "5" }, "tabId"],
+    ["browser_screenshot", { format: "gif" }, "format"],
+    ["browser_screenshot", { format: "jpeg", quality: 101 }, "quality"],
+    ["browser_screenshot", { format: "jpeg", quality: -1 }, "quality"],
+    ["browser_evaluate", {}, "expression"],
+    ["browser_click", { selector: null }, "selector"],
+    ["browser_fill", { selector: "#a" }, "value"],
+    ["browser_get_content", { format: "markdown" }, "format"],
+    ["browser_get_console", { clear: "yes" }, "clear"],
+    ["browser_wait_for", { selector: "#a", timeout: "10" }, "timeout"],
+    ["browser_send_message", { type: "x", data: "not-an-object" }, "data"],
+  ])("%s refuses %j without contacting the extension", async (name, args, field) => {
+    const ws = mockWs();
+    const client = await connect(ws);
+
+    const message = await refusal(client, name, args);
+
+    expect(message).not.toBe("ACCEPTED");
+    expect(message).toContain(field);
+    expect(ws.send).not.toHaveBeenCalled();
+  });
+
+  it("refuses an unknown tool", async () => {
+    const ws = mockWs();
+    const client = await connect(ws);
+
+    expect(await refusal(client, "browser_nope", {})).toContain("browser_nope");
+    expect(ws.send).not.toHaveBeenCalled();
+  });
+
+  it("delivers a screenshot as a valid image block", async () => {
+    const client = await connect(mockWs({
+      send: vi.fn().mockResolvedValue({ data: "aGVsbG8=", mimeType: "image/png" }),
+    }));
+
+    const result: any = await client.callTool({ name: "browser_screenshot", arguments: {} });
+
+    expect(result.content).toEqual([{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }]);
+  });
+
+  it("lists identical tools and prompts on every call and every server instance", async () => {
+    const first = await connect(mockWs());
+    const second = await connect(mockWs({ isConnected: false }));
+
+    const tools = await first.listTools();
+    expect(await first.listTools()).toEqual(tools);
+    expect(await second.listTools()).toEqual(tools);
+
+    const prompts = await first.listPrompts();
+    expect(await first.listPrompts()).toEqual(prompts);
+    expect(await second.listPrompts()).toEqual(prompts);
+  });
+
+  it("advertises exactly the required arguments for each tool", async () => {
+    const client = await connect(mockWs());
+    const { tools } = await client.listTools();
+
+    const required = Object.fromEntries(
+      tools.map((t) => [t.name, [...(t.inputSchema.required ?? [])].sort()]),
+    );
+    expect(required).toEqual({
+      browser_status: [],
+      browser_navigate: ["url"],
+      browser_screenshot: [],
+      browser_evaluate: ["expression"],
+      browser_click: ["selector"],
+      browser_fill: ["selector", "value"],
+      browser_get_content: [],
+      browser_get_tabs: [],
+      browser_get_console: [],
+      browser_wait_for: ["selector"],
+      browser_send_message: ["type"],
+    });
+  });
+
+  it("serves prompts with optional arguments and refuses unknown ones", async () => {
+    const client = await connect(mockWs());
+
+    const { prompts } = await client.listPrompts();
+    expect(prompts.map((p) => p.name).sort()).toEqual(["browse", "qa-runner"]);
+    for (const prompt of prompts) {
+      expect(prompt.arguments).toHaveLength(1);
+      expect(prompt.arguments![0].required).toBeFalsy();
+    }
+
+    const result: any = await client.getPrompt({ name: "browse", arguments: { task: "Open the docs" } });
+    expect(result.messages[0].content.text).toContain("## Task: Open the docs");
+
+    await expect(client.getPrompt({ name: "nope", arguments: {} })).rejects.toThrow("nope");
+  });
+
+  it("only mentions registered tools in its prompts", async () => {
+    const client = await connect(mockWs());
+    const registered = new Set((await client.listTools()).tools.map((t) => t.name));
+
+    for (const name of ["browse", "qa-runner"]) {
+      const result: any = await client.getPrompt({ name, arguments: {} });
+      const mentioned: string[] = result.messages[0].content.text.match(/\bbrowser_[a-z_]+/g);
+      expect(mentioned.length).toBeGreaterThan(0);
+      expect(mentioned.filter((tool) => !registered.has(tool))).toEqual([]);
+    }
   });
 });

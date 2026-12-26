@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { METHODS, SCREENSHOT_TIMEOUT_MS, type JsonRpcError } from "./protocol.js";
+import { MAX_TIMEOUT_MS, METHODS, SCREENSHOT_TIMEOUT_MS, type JsonRpcError } from "./protocol.js";
 import { BridgeWebSocketServer } from "./ws-server.js";
 import { logger } from "./utils/logger.js";
 import { registerPrompts } from "./prompts.js";
@@ -78,6 +78,10 @@ export function createMcpServer(ws: BridgeWebSocketServer): McpServer {
           data: string;
           mimeType: string;
         };
+        // An image block without data is an invalid MCP result, so report it as a tool error.
+        if (typeof result?.data !== "string" || typeof result.mimeType !== "string") {
+          return textResult("Screenshot failed: extension returned no image data", true);
+        }
         return {
           content: [{
             type: "image" as const,
@@ -158,8 +162,9 @@ export function createMcpServer(ws: BridgeWebSocketServer): McpServer {
     async ({ tabId, selector, format }) => {
       try {
         const result = await ws.send(METHODS.GET_CONTENT, { tabId, selector, format });
-        const content = result as { content: string; url: string; title: string };
-        return textResult(`URL: ${content.url}\nTitle: ${content.title}\n\n${content.content}`);
+        // `content` is absent when the element has no innerText (e.g. an <svg>).
+        const content = result as { content?: string; url: string; title: string };
+        return textResult(`URL: ${content.url}\nTitle: ${content.title}\n\n${content.content ?? ""}`);
       } catch (err) {
         return textResult(`Get content failed: ${errorText(err)}`, true);
       }
@@ -209,7 +214,9 @@ export function createMcpServer(ws: BridgeWebSocketServer): McpServer {
       timeout: z.number().optional().describe("Timeout in milliseconds (default: 30000)"),
     },
     async ({ selector, tabId, timeout }) => {
-      const waitTimeout = timeout || 30000;
+      // Non-positive means "use the default". Cap the rest so that neither this server's timer
+      // nor the extension's overflows setTimeout and fires immediately.
+      const waitTimeout = Math.min(timeout && timeout > 0 ? timeout : 30000, MAX_TIMEOUT_MS - 5000);
       try {
         const result = await ws.send(METHODS.WAIT_FOR, { selector, tabId, timeout: waitTimeout }, waitTimeout + 5000);
         return textResult(JSON.stringify(result, null, 2));

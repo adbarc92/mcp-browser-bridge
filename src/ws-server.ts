@@ -4,16 +4,43 @@ import {
   EXTENSION_ORIGIN,
   KEEPALIVE_INTERVAL_MS,
   WS_PORT,
-  type JsonRpcMessage,
-  type JsonRpcResponse,
   type JsonRpcEvent,
-  type JsonRpcRequest,
   type JsonRpcError,
 } from "./protocol.js";
 import { PendingRequests } from "./utils/pending-requests.js";
 import { logger } from "./utils/logger.js";
 
 type EventHandler = (event: JsonRpcEvent) => void;
+
+const LOG_PREVIEW_CHARS = 200;
+
+// Frames can be many megabytes (screenshots); never dump a whole one into the log.
+function preview(raw: string): string {
+  return raw.length > LOG_PREVIEW_CHARS
+    ? `${raw.slice(0, LOG_PREVIEW_CHARS)}... (${raw.length} chars)`
+    : raw;
+}
+
+// Callers rely on rejections having a `message`, so wrap anything that isn't a proper error.
+// Must never throw: it runs in the socket message callback, where a throw kills the process.
+function toJsonRpcError(error: unknown): JsonRpcError {
+  if (
+    typeof error === "object" && error !== null &&
+    typeof (error as JsonRpcError).message === "string"
+  ) {
+    return error as JsonRpcError;
+  }
+  let message: string;
+  try {
+    message = typeof error === "string" && error
+      ? error
+      : `Malformed response from extension (error: ${JSON.stringify(error)})`;
+  } catch {
+    // JSON.parse accepts nesting deep enough to overflow the stack in JSON.stringify
+    message = "Unknown extension error";
+  }
+  return { code: ErrorCodes.INTERNAL_ERROR, message };
+}
 
 export class BridgeWebSocketServer {
   private wss: WebSocketServer | null = null;
@@ -41,7 +68,14 @@ export class BridgeWebSocketServer {
   }
 
   start(): void {
-    this.wss = new WebSocketServer({
+    if (this.wss) {
+      // Overwriting the reference would leave the first server holding the port, unstoppable.
+      logger.warn("WebSocket server already started");
+      return;
+    }
+
+    let listening = false;
+    const wss = new WebSocketServer({
       host: "127.0.0.1",
       port: WS_PORT,
       verifyClient: (
@@ -68,26 +102,37 @@ export class BridgeWebSocketServer {
       },
     });
 
-    this.wss.on("listening", () => {
+    this.wss = wss;
+
+    wss.on("listening", () => {
+      listening = true;
       logger.info(`WebSocket server listening on 127.0.0.1:${WS_PORT}`);
     });
 
-    this.wss.on("connection", (ws, req) => {
+    wss.on("connection", (ws, req) => {
       const origin = req.headers.origin || "unknown";
       logger.info(`Extension connected from ${origin}`);
 
-      // Single client - close existing connection cleanly before reassigning
-      if (this.client && this.client.readyState === WebSocket.OPEN) {
-        logger.info("Replacing existing client connection");
-        const oldClient = this.client;
-        this.client = null; // Detach first so the old close handler is a no-op
-        oldClient.close(1000, "Replaced by new connection");
-      }
-
+      // Single client: reassign first so the old connection's close handler is a no-op
+      const oldClient = this.client;
       this.client = ws;
+      if (oldClient) {
+        if (oldClient.readyState === WebSocket.OPEN) {
+          logger.info("Replacing existing client connection");
+          oldClient.close(1000, "Replaced by new connection");
+        }
+        // That no-op also skips its rejectAll, so fail the old connection's requests here
+        // instead of leaving them to hang until they time out.
+        this.pendingRequests.rejectAll({
+          code: ErrorCodes.NOT_CONNECTED,
+          message: "Extension disconnected (replaced by a new connection)",
+        });
+      }
       this.startKeepalive();
 
       ws.on("message", (data) => {
+        // A replaced socket can still deliver frames until its close handshake finishes
+        if (this.client !== ws) return;
         this.handleMessage(data.toString());
       });
 
@@ -108,8 +153,10 @@ export class BridgeWebSocketServer {
       });
     });
 
-    this.wss.on("error", (err) => {
+    wss.on("error", (err) => {
       logger.error("WebSocket server error", err.message);
+      // Never bound (e.g. port in use): drop it so start() can be retried
+      if (!listening && this.wss === wss) this.wss = null;
     });
   }
 
@@ -141,7 +188,22 @@ export class BridgeWebSocketServer {
 
     const { request, promise } = this.pendingRequests.create(method, params, timeoutMs);
     logger.debug(`Sending request: ${method}`, request);
-    this.client!.send(JSON.stringify(request));
+    // If sending fails, settle the request now. Throwing past it would orphan `promise`, whose
+    // later timeout would be an unhandled rejection that kills the process.
+    try {
+      this.client!.send(JSON.stringify(request), (err) => {
+        if (!err) return;
+        this.pendingRequests.reject(request.id, {
+          code: ErrorCodes.NOT_CONNECTED,
+          message: `Failed to send request to extension: ${err.message}`,
+        });
+      });
+    } catch (err) {
+      this.pendingRequests.reject(request.id, {
+        code: ErrorCodes.INTERNAL_ERROR,
+        message: `Failed to send request: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
     return promise;
   }
 
@@ -158,28 +220,36 @@ export class BridgeWebSocketServer {
       return;
     }
 
-    let message: JsonRpcMessage;
+    let parsed: unknown;
     try {
-      message = JSON.parse(raw);
+      parsed = JSON.parse(raw);
     } catch {
-      logger.warn("Failed to parse message", raw);
+      logger.warn("Failed to parse message", preview(raw));
       return;
     }
 
-    // Response to a pending request
-    if ("id" in message && message.id !== null && ("result" in message || "error" in message)) {
-      const response = message as JsonRpcResponse;
-      if (response.error) {
-        this.pendingRequests.reject(response.id, response.error);
-      } else {
-        this.pendingRequests.resolve(response.id, response.result);
-      }
+    // Valid JSON need not be an object, and `"id" in null` would throw out of the socket callback
+    if (typeof parsed !== "object" || parsed === null) {
+      logger.warn("Unhandled message", preview(raw));
+      return;
+    }
+    const message = parsed as { id?: unknown; method?: unknown; result?: unknown; error?: unknown };
+    const hasId = message.id !== undefined && message.id !== null;
+
+    // Response to a pending request. One carrying neither result nor error is malformed, but
+    // still names its request, so fail that request rather than letting it time out.
+    if (hasId && ("result" in message || "error" in message || !("method" in message))) {
+      const id = message.id as string; // any other type matches no pending request
+      const settled = message.error || !("result" in message)
+        ? this.pendingRequests.reject(id, toJsonRpcError(message.error))
+        : this.pendingRequests.resolve(id, message.result);
+      if (!settled) logger.debug("Ignoring response with unknown or already settled id", message.id);
       return;
     }
 
     // Unsolicited event from extension
-    if ("method" in message && ("id" in message ? message.id === null : true)) {
-      const event = message as JsonRpcEvent;
+    if ("method" in message && !hasId) {
+      const event = parsed as JsonRpcEvent;
       logger.debug(`Received event: ${event.method}`);
       const handlers = this.eventHandlers.get(event.method) || [];
       for (const handler of handlers) {
@@ -192,7 +262,7 @@ export class BridgeWebSocketServer {
       return;
     }
 
-    logger.warn("Unhandled message", message);
+    logger.warn("Unhandled message", preview(raw));
   }
 
   private startKeepalive(): void {

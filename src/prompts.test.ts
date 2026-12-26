@@ -96,4 +96,31 @@ describe("registerPrompts", () => {
       expect(text).toContain("app_url:");
     });
   });
+
+  describe.each([
+    ["browse", "task", "## Task:"],
+    ["qa-runner", "checklist", "## Run Checklist:"],
+  ])("%s argument handling", (name, arg, heading) => {
+    async function render(value: string | undefined): Promise<string> {
+      const result = await getPrompts(mcp)[name].callback({ [arg]: value }, {});
+      return result.messages[0].content.text;
+    }
+
+    it("treats an empty argument as omitted", async () => {
+      const text = await render("");
+      expect(text).toBe(await render(undefined));
+      expect(text).not.toContain(heading);
+    });
+
+    it("appends the argument verbatim after the unchanged instructions", async () => {
+      const value = "line one\n`code` $& ${x} \"quoted\" — ünïcode";
+      expect(await render(value)).toBe(`${await render(undefined)}\n\n${heading} ${value}`);
+    });
+
+    it("does not carry an argument over into later calls", async () => {
+      const before = await render(undefined);
+      await render("something");
+      expect(await render(undefined)).toBe(before);
+    });
+  });
 });

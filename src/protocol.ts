@@ -61,6 +61,8 @@ export const METHODS = {
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
 export const SCREENSHOT_TIMEOUT_MS = 60_000;
+// Largest delay setTimeout accepts (2^31 - 1); anything above it fires after 1ms instead.
+export const MAX_TIMEOUT_MS = 2_147_483_647;
 export const KEEPALIVE_INTERVAL_MS = 20_000;
 export const WS_PORT = parseInt(process.env.BRIDGE_WS_PORT || "7483", 10);
 
