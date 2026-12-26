@@ -64,6 +64,11 @@ export const SCREENSHOT_TIMEOUT_MS = 60_000;
 // Largest delay setTimeout accepts (2^31 - 1); anything above it fires after 1ms instead.
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 export const KEEPALIVE_INTERVAL_MS = 20_000;
+// Largest frame either way, in UTF-8 bytes. Equal to the `ws` default, but pinned here because
+// going over it drops the connection; full-resolution PNG screenshots need tens of megabytes.
+export const MAX_FRAME_BYTES = 100 * 1024 * 1024;
+// Deepest nesting accepted in a frame. Generous for real page data, far below stack overflow.
+export const MAX_JSON_DEPTH = 128;
 export const WS_PORT = parseInt(process.env.BRIDGE_WS_PORT || "7483", 10);
 
 // The only origin allowed to connect. The extension ID is pinned by the `key` field in
