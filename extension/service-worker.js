@@ -36,6 +36,7 @@ function connect() {
   const thisWs = ws;
 
   ws.onopen = () => {
+    if (ws !== thisWs) return;
     console.log("[Bridge] Connected to server");
     isConnecting = false;
     reconnectDelay = 1000;
@@ -43,15 +44,17 @@ function connect() {
   };
 
   ws.onmessage = (event) => {
+    // A replaced socket can still deliver frames until its close handshake finishes
+    if (ws !== thisWs) return;
     handleMessage(event.data);
   };
 
   ws.onclose = (event) => {
     console.log(`[Bridge] Disconnected: ${event.code} ${event.reason}`);
-    isConnecting = false;
     // Only update state and reconnect if this is still the active connection.
     // Prevents stale onclose from clobbering a newer connection.
     if (ws === thisWs) {
+      isConnecting = false;
       ws = null;
       updateBadge(false);
       scheduleReconnect();
@@ -60,7 +63,7 @@ function connect() {
 
   ws.onerror = (event) => {
     console.error("[Bridge] WebSocket error");
-    isConnecting = false;
+    if (ws === thisWs) isConnecting = false;
   };
 }
 
@@ -73,7 +76,22 @@ function disconnect() {
     ws.close(1000, "User disconnect");
     ws = null;
   }
+  // The abandoned socket's handlers no longer touch this flag, so an attempt still in
+  // progress has to be cleared here or every later connect() would return early.
+  isConnecting = false;
   updateBadge(false);
+}
+
+// Send if connected. Never throws: a socket that fails here also fires onclose, which reconnects.
+function safeSend(data) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  try {
+    ws.send(data);
+    return true;
+  } catch (err) {
+    console.warn("[Bridge] Send failed:", err);
+    return false;
+  }
 }
 
 function scheduleReconnect() {
@@ -101,8 +119,8 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     // A pending reconnect timer may have been lost to suspension — reset backoff and retry now.
     reconnectDelay = 1000;
     connect();
-  } else if (ws.readyState === WebSocket.OPEN) {
-    ws.send("pong"); // server ignores "pong"; keeps the socket warm
+  } else {
+    safeSend("pong"); // server ignores "pong"; keeps the socket warm
   }
 });
 
@@ -118,12 +136,19 @@ function updateBadge(connected) {
 
 // --- Message Handling ---
 
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function handleMessage(raw) {
   // Handle keepalive
   if (raw === "ping") {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send("pong");
-    }
+    safeSend("pong");
+    return;
+  }
+
+  if (typeof raw !== "string") {
+    console.warn("[Bridge] Ignoring binary frame");
     return;
   }
 
@@ -131,12 +156,22 @@ function handleMessage(raw) {
   try {
     message = JSON.parse(raw);
   } catch {
-    console.error("[Bridge] Failed to parse message:", raw);
+    console.error("[Bridge] Failed to parse message:", raw.slice(0, 200));
     return;
   }
 
-  if (!message.jsonrpc || !message.id || !message.method) {
-    console.warn("[Bridge] Unknown message format:", message);
+  // Without a usable id there is no request to answer
+  if (!isPlainObject(message) || typeof message.id !== "string" || !message.id) {
+    console.warn("[Bridge] Unknown message format:", raw.slice(0, 200));
+    return;
+  }
+
+  if (
+    message.jsonrpc !== "2.0" ||
+    typeof message.method !== "string" ||
+    (message.params !== undefined && !isPlainObject(message.params))
+  ) {
+    sendError(message.id, -32600, "Invalid request");
     return;
   }
 
@@ -194,21 +229,16 @@ async function handleRequest(request) {
 }
 
 function sendResult(id, result) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
-  }
+  safeSend(JSON.stringify({ jsonrpc: "2.0", id, result }));
 }
 
 function sendError(id, code, message) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }));
-  }
+  safeSend(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }));
 }
 
 function sendEvent(method, params) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ jsonrpc: "2.0", id: null, method, params }));
-  }
+  if (!ws || ws.readyState !== WebSocket.OPEN) return; // skip serializing what can't be sent
+  safeSend(JSON.stringify({ jsonrpc: "2.0", id: null, method, params }));
 }
 
 // --- Helper: resolve tab ID ---
@@ -543,7 +573,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  // Only the popup may control the connection. It has no sender.tab; content scripts, which
+  // share a process with web pages, always do.
+  if ((message.type === "set-port" || message.type === "reconnect") && sender.tab) {
+    sendResponse({ ok: false, error: "Not allowed from a tab" });
+    return;
+  }
+
   if (message.type === "set-port") {
+    if (!Number.isInteger(message.port) || message.port < 1024 || message.port > 65535) {
+      sendResponse({ ok: false, error: "Invalid port" });
+      return;
+    }
     port = message.port;
     disconnect();
     connect();

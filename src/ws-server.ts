@@ -3,12 +3,15 @@ import {
   ErrorCodes,
   EXTENSION_ORIGIN,
   KEEPALIVE_INTERVAL_MS,
+  MAX_FRAME_BYTES,
+  MAX_JSON_DEPTH,
   WS_PORT,
   type JsonRpcEvent,
   type JsonRpcError,
 } from "./protocol.js";
 import { PendingRequests } from "./utils/pending-requests.js";
 import { logger } from "./utils/logger.js";
+import { exceedsByteLength, exceedsDepth, isAllowedHost, isAllowedOrigin } from "./validation.js";
 
 type EventHandler = (event: JsonRpcEvent) => void;
 
@@ -78,14 +81,21 @@ export class BridgeWebSocketServer {
     const wss = new WebSocketServer({
       host: "127.0.0.1",
       port: WS_PORT,
+      maxPayload: MAX_FRAME_BYTES,
       verifyClient: (
         info: { origin: string | undefined; req: import("http").IncomingMessage },
         callback: (result: boolean, code?: number, message?: string) => void,
       ) => {
+        const host = info.req.headers.host;
+        if (!isAllowedHost(host, WS_PORT)) {
+          logger.warn(`Rejected connection with Host: ${JSON.stringify(host ?? null)}`);
+          callback(false, 403, "Forbidden");
+          return;
+        }
         // Only this project's extension may connect: exact match on its pinned origin.
         // Other extensions, web pages, and clients sending no Origin header are refused.
         const origin = info.origin ?? null;
-        if (origin !== EXTENSION_ORIGIN) {
+        if (!isAllowedOrigin(origin, [EXTENSION_ORIGIN])) {
           // A refused extension retries every <=30s forever; warn once per origin, not per retry.
           const message = `Rejected connection from origin: ${JSON.stringify(origin)}`;
           if (origin === this.lastRejectedOrigin) logger.debug(message);
@@ -191,7 +201,15 @@ export class BridgeWebSocketServer {
     // If sending fails, settle the request now. Throwing past it would orphan `promise`, whose
     // later timeout would be an unhandled rejection that kills the process.
     try {
-      this.client!.send(JSON.stringify(request), (err) => {
+      const frame = JSON.stringify(request);
+      if (exceedsByteLength(frame, MAX_FRAME_BYTES)) {
+        this.pendingRequests.reject(request.id, {
+          code: ErrorCodes.INVALID_PARAMS,
+          message: `Request is larger than the ${MAX_FRAME_BYTES}-byte limit`,
+        });
+        return promise;
+      }
+      this.client!.send(frame, (err) => {
         if (!err) return;
         this.pendingRequests.reject(request.id, {
           code: ErrorCodes.NOT_CONNECTED,
@@ -235,6 +253,19 @@ export class BridgeWebSocketServer {
     }
     const message = parsed as { id?: unknown; method?: unknown; result?: unknown; error?: unknown };
     const hasId = message.id !== undefined && message.id !== null;
+
+    // Consumers walk this data recursively. As with other malformed frames, one that names a
+    // pending request fails that request rather than letting it time out.
+    if (exceedsDepth(parsed, MAX_JSON_DEPTH)) {
+      logger.warn("Dropped message nested too deeply", preview(raw));
+      if (hasId) {
+        this.pendingRequests.reject(message.id as string, {
+          code: ErrorCodes.INTERNAL_ERROR,
+          message: `Malformed response from extension (nested deeper than ${MAX_JSON_DEPTH} levels)`,
+        });
+      }
+      return;
+    }
 
     // Response to a pending request. One carrying neither result nor error is malformed, but
     // still names its request, so fail that request rather than letting it time out.

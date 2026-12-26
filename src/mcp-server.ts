@@ -1,9 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { MAX_TIMEOUT_MS, METHODS, SCREENSHOT_TIMEOUT_MS, type JsonRpcError } from "./protocol.js";
+import { MAX_JSON_DEPTH, MAX_TIMEOUT_MS, METHODS, SCREENSHOT_TIMEOUT_MS, type JsonRpcError } from "./protocol.js";
 import { BridgeWebSocketServer } from "./ws-server.js";
 import { logger } from "./utils/logger.js";
 import { registerPrompts } from "./prompts.js";
+import { exceedsDepth, navigationUrlError, stripUnsafeKeys } from "./validation.js";
 
 function errorText(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
@@ -50,10 +51,12 @@ export function createMcpServer(ws: BridgeWebSocketServer): McpServer {
     "browser_navigate",
     "Navigate a browser tab to the specified URL",
     {
-      url: z.string().describe("The URL to navigate to"),
+      url: z.string().describe("The absolute http:// or https:// URL to navigate to"),
       tabId: z.number().optional().describe("Tab ID (defaults to active tab)"),
     },
     async ({ url, tabId }) => {
+      const urlError = navigationUrlError(url);
+      if (urlError) return textResult(`Navigation failed: ${urlError}`, true);
       try {
         const result = await ws.send(METHODS.NAVIGATE, { url, tabId });
         return textResult(JSON.stringify(result, null, 2));
@@ -235,8 +238,11 @@ export function createMcpServer(ws: BridgeWebSocketServer): McpServer {
       data: z.record(z.unknown()).optional().describe("Optional data payload"),
     },
     async ({ type, data }) => {
+      if (exceedsDepth(data, MAX_JSON_DEPTH)) {
+        return textResult(`Send message failed: data is nested deeper than ${MAX_JSON_DEPTH} levels`, true);
+      }
       try {
-        const result = await ws.send(METHODS.CUSTOM_MESSAGE, { type, data });
+        const result = await ws.send(METHODS.CUSTOM_MESSAGE, { type, data: stripUnsafeKeys(data) });
         return textResult(JSON.stringify(result, null, 2));
       } catch (err) {
         return textResult(`Send message failed: ${errorText(err)}`, true);
