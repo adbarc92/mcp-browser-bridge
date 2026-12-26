@@ -22,6 +22,7 @@ function preview(raw: string): string {
 }
 
 // Callers rely on rejections having a `message`, so wrap anything that isn't a proper error.
+// Must never throw: it runs in the socket message callback, where a throw kills the process.
 function toJsonRpcError(error: unknown): JsonRpcError {
   if (
     typeof error === "object" && error !== null &&
@@ -29,12 +30,16 @@ function toJsonRpcError(error: unknown): JsonRpcError {
   ) {
     return error as JsonRpcError;
   }
-  return {
-    code: ErrorCodes.INTERNAL_ERROR,
-    message: typeof error === "string" && error
+  let message: string;
+  try {
+    message = typeof error === "string" && error
       ? error
-      : `Malformed response from extension (error: ${JSON.stringify(error)})`,
-  };
+      : `Malformed response from extension (error: ${JSON.stringify(error)})`;
+  } catch {
+    // JSON.parse accepts nesting deep enough to overflow the stack in JSON.stringify
+    message = "Unknown extension error";
+  }
+  return { code: ErrorCodes.INTERNAL_ERROR, message };
 }
 
 export class BridgeWebSocketServer {

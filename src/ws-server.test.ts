@@ -322,4 +322,188 @@ describe("BridgeWebSocketServer", () => {
       expect(err.message).toContain("shutting down");
     });
   });
+
+  // Start a request and wait until the extension has received it. The outcome is captured
+  // rather than thrown, so a rejection is never momentarily unhandled.
+  async function startRequest(client: WebSocket) {
+    const received = nextRequest(client);
+    const outcome: Promise<{ result?: any; error?: any }> = server
+      .send("browser.navigate", { url: "https://example.com" })
+      .then((result) => ({ result }), (error) => ({ error }));
+    const { id } = await received;
+    return { id: id as string, outcome };
+  }
+
+  async function expectRoundTrip(client: WebSocket): Promise<void> {
+    const { id, outcome } = await startRequest(client);
+    reply(client, { id, result: { ok: true } });
+    expect(await outcome).toEqual({ result: { ok: true } });
+    expect(pendingCount()).toBe(0);
+  }
+
+  describe("client replacement", () => {
+    it("rejects the in-flight request when its client is replaced", async () => {
+      const client1 = await connectClient();
+      const { outcome } = await startRequest(client1);
+      expect(pendingCount()).toBe(1);
+
+      const closed = waitForClose(client1);
+      const client2 = await connectClient();
+
+      const { error } = await outcome;
+      expect(error.code).toBe(ErrorCodes.NOT_CONNECTED);
+      expect(error.message).toContain("replaced by a new connection");
+      expect(pendingCount()).toBe(0);
+      expect(await closed).toEqual({ code: 1000, reason: "Replaced by new connection" });
+
+      // The old socket's close handler must not tear down the new connection
+      expect(server.isConnected).toBe(true);
+      await expectRoundTrip(client2);
+    });
+
+    it("ignores late response frames from a replaced socket", async () => {
+      const client1 = await connectClient();
+      const staleSocket: WebSocket = (server as any).client;
+      const old = await startRequest(client1);
+
+      // Paused, client1 never sees the server's close frame, so it stays able to send
+      client1.pause();
+      const client2 = await connectClient();
+      expect((await old.outcome).error.code).toBe(ErrorCodes.NOT_CONNECTED);
+      const active = await startRequest(client2);
+
+      const lateFrames = [
+        { id: old.id, result: { from: "stale" } },
+        { id: active.id, error: { code: ErrorCodes.EXECUTION_ERROR, message: "stale" } },
+        { id: active.id, result: { from: "stale" } },
+      ];
+      for (const frame of lateFrames) {
+        // Registered after the server's own listener, so it fires once the server is done
+        const delivered = waitForMessage(staleSocket);
+        reply(client1, frame);
+        await delivered;
+        expect(pendingCount()).toBe(1);
+      }
+
+      reply(client2, { id: active.id, result: { from: "active" } });
+      expect(await active.outcome).toEqual({ result: { from: "active" } });
+      expect(pendingCount()).toBe(0);
+    });
+  });
+
+  describe("send failure", () => {
+    it("rejects immediately when the socket write fails", async () => {
+      await connectClient();
+      // Destroyed underneath ws: it still reports OPEN, but the write fails
+      (server as any).client._socket.destroy();
+      expect(server.isConnected).toBe(true);
+
+      const err: any = await server.send("browser.getTabs").catch((e) => e);
+      expect(err.code).toBe(ErrorCodes.NOT_CONNECTED);
+      expect(err.message).toContain("Failed to send request to extension");
+      expect(pendingCount()).toBe(0);
+
+      await expectRoundTrip(await connectClient());
+    });
+
+    it("rejects immediately when the request cannot be serialized", async () => {
+      const client = await connectClient();
+
+      const err: any = await server.send("browser.fill", { value: BigInt(1) }).catch((e) => e);
+      expect(err.code).toBe(ErrorCodes.INTERNAL_ERROR);
+      expect(err.message).toContain("Failed to send request");
+      expect(pendingCount()).toBe(0);
+
+      await expectRoundTrip(client);
+    });
+  });
+
+  describe("malformed response frames", () => {
+    // Deep enough to overflow a recursive JSON.stringify. Built by hand for the same reason.
+    const NESTING = 100_000;
+    const deepErrorFrame = (id: string) =>
+      `{"jsonrpc":"2.0","id":${JSON.stringify(id)},` +
+      `"error":{"data":${"[".repeat(NESTING)}${"]".repeat(NESTING)}}}`;
+
+    it.each([
+      ["invalid JSON", "{not json"],
+      ["an empty frame", ""],
+      ["JSON null", "null"],
+      ["a JSON primitive", "42"],
+      ["a result with no id", '{"jsonrpc":"2.0","result":{"ok":false}}'],
+      ["a result with a null id", '{"jsonrpc":"2.0","id":null,"result":{"ok":false}}'],
+      ["an error with no id", '{"jsonrpc":"2.0","error":{"code":-32603,"message":"x"}}'],
+      ["a result with an unknown id", '{"jsonrpc":"2.0","id":"unknown","result":{"ok":false}}'],
+      ["a deeply nested error with an unknown id", deepErrorFrame("unknown")],
+    ])("ignores %s without disturbing the pending request", async (_name, frame) => {
+      const client = await connectClient();
+      const { id, outcome } = await startRequest(client);
+
+      // Frames arrive in order, so the valid reply is only handled after the malformed one
+      client.send(frame);
+      reply(client, { id, result: { ok: true } });
+
+      expect(await outcome).toEqual({ result: { ok: true } });
+      expect(pendingCount()).toBe(0);
+      expect(server.isConnected).toBe(true);
+    });
+
+    it.each([
+      ["a null error", { error: null }, "(error: null)"],
+      ["a numeric error", { error: 7 }, "(error: 7)"],
+      ["a string error", { error: "boom" }, "boom"],
+      ["an error without a message", { error: { code: 1 } }, '(error: {"code":1})'],
+      ["an error with a non-string message", { error: { message: 42 } }, '(error: {"message":42})'],
+      ["neither result nor error", {}, "Malformed response from extension"],
+    ])("rejects the pending request on %s", async (_name, body, expected) => {
+      const client = await connectClient();
+      const { id, outcome } = await startRequest(client);
+
+      reply(client, { id, ...body });
+
+      const { error } = await outcome;
+      expect(error.code).toBe(ErrorCodes.INTERNAL_ERROR);
+      expect(error.message).toContain(expected);
+      expect(pendingCount()).toBe(0);
+      await expectRoundTrip(client);
+    });
+
+    it("rejects the pending request on a deeply nested error and keeps serving", async () => {
+      const client = await connectClient();
+      const { id, outcome } = await startRequest(client);
+
+      client.send(deepErrorFrame(id));
+
+      // The text is not asserted: newer V8 versions can stringify this without overflowing.
+      // The next test pins the fallback on every version.
+      const { error } = await outcome;
+      expect(error.code).toBe(ErrorCodes.INTERNAL_ERROR);
+      expect(typeof error.message).toBe("string");
+      expect(pendingCount()).toBe(0);
+      await expectRoundTrip(client);
+    });
+
+    it("falls back to a fixed message when the error cannot be stringified", async () => {
+      const client = await connectClient();
+      const { id, outcome } = await startRequest(client);
+
+      const realStringify = JSON.stringify as (...args: any[]) => string;
+      const spy = vi.spyOn(JSON, "stringify").mockImplementation(((...args: any[]) => {
+        if (args[0]?.unserializable) throw new RangeError("Maximum call stack size exceeded");
+        return realStringify(...args);
+      }) as typeof JSON.stringify);
+      try {
+        reply(client, { id, error: { unserializable: true } });
+        const { error } = await outcome;
+        expect(error).toEqual({
+          code: ErrorCodes.INTERNAL_ERROR,
+          message: "Unknown extension error",
+        });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(pendingCount()).toBe(0);
+      await expectRoundTrip(client);
+    });
+  });
 });
