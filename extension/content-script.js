@@ -33,13 +33,17 @@
   // Copy `value` into plain data that JSON.stringify can handle without running page code.
   // Page objects can throw from anywhere (getters, Proxy traps, even `instanceof` on a
   // revoked Proxy), so each value is read under its own try and a bad one costs only itself.
-  function toPlain(value, depth, ancestors, budget) {
+  function toPlain(value, depth, ancestors, budget, key = "") {
     if (typeof value === "string") {
       const text = clip(value, Math.max(budget.chars, 0));
       budget.chars -= text.length;
       return text;
     }
-    if (typeof value === "bigint") return `${value}n`;
+    if (typeof value === "bigint") {
+      const text = clip(`${value}n`, Math.max(budget.chars, 0));
+      budget.chars -= text.length;
+      return text;
+    }
     // Dropped by JSON.stringify, as before. Copying a function named toJSON would run it.
     if (typeof value === "function" || typeof value === "symbol") return undefined;
     if (typeof value !== "object" || value === null) return value;
@@ -48,16 +52,16 @@
       if (ancestors.has(value)) return "[Circular]";
       if (depth >= MAX_DEPTH) return Array.isArray(value) ? "[Array]" : "[Object]";
       if (value instanceof Error) {
-        return toPlain(describeError(value), depth, ancestors, budget);
+        return toPlain(describeError(value), depth, ancestors, budget, key);
       }
 
       ancestors.add(value);
       try {
         // Date, URL and many library types only have a useful form through toJSON
         if (typeof value.toJSON === "function") {
-          const json = value.toJSON();
+          const json = value.toJSON(key);
           if (typeof json !== "object" || json === null) {
-            return toPlain(json, depth, ancestors, budget);
+            return toPlain(json, depth, ancestors, budget, key);
           }
           if (json !== value) {
             if (ancestors.has(json)) return "[Circular]";
@@ -83,7 +87,7 @@
       } catch {
         return "[Throws]";
       }
-      return toPlain(child, depth + 1, ancestors, budget);
+      return toPlain(child, depth + 1, ancestors, budget, String(key));
     };
 
     if (Array.isArray(source)) {

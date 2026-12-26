@@ -342,12 +342,21 @@ describe("content script serializer", () => {
     ["too many arguments", "console.log(...new Array(10_000).fill('arg'))"],
     ["many large arguments", "console.log(...new Array(40).fill('x'.repeat(30_000)))"],
     ["an error with a huge message", "console.log(new Error('x'.repeat(5_000_000)))"],
+    ["an array of huge BigInts", "console.log(new Array(200).fill(BigInt('9'.repeat(2000))))"],
   ])("bounds %s", (_name, code) => {
     const { sent, page } = setup();
     page(code);
     expect(sent).toHaveLength(1);
     expect(totalChars(sent[0])).toBeGreaterThan(0);
     expect(totalChars(sent[0])).toBeLessThanOrEqual(MAX_CALL_CHARS + MARKER_ALLOWANCE);
+  });
+
+  it("passes the containing property key to toJSON", () => {
+    const { sent, page } = setup();
+    page("console.log({ item: { toJSON(key) { return 'key:' + key; } }, arr: [{ toJSON(key) { return 'idx:' + key; } }] })");
+    expect(sent).toHaveLength(1);
+    expect(sent[0].args[0]).toContain('"item": "key:item"');
+    expect(sent[0].args[0]).toContain('"idx:0"');
     expect(sent[0].args.length).toBeLessThanOrEqual(51);
     expect(sent[0].url.length).toBeLessThanOrEqual(2048);
     expect(sent[0].line.length).toBeLessThanOrEqual(2048);
