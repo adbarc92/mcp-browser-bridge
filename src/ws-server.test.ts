@@ -11,6 +11,7 @@ vi.mock("./protocol.js", async (importOriginal) => {
 
 const { BridgeWebSocketServer } = await import("./ws-server.js");
 const { ErrorCodes } = await import("./protocol.js");
+const { createMcpServer } = await import("./mcp-server.js");
 
 const TEST_PORT = 17483;
 
@@ -29,11 +30,15 @@ function extensionIdFromManifest(): string {
 
 const REAL_EXTENSION_ORIGIN = `chrome-extension://${extensionIdFromManifest()}`;
 
+// Every client opened by a test, so teardown closes them even when an assertion fails.
+const openClients: WebSocket[] = [];
+
 function connectClient(): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
     const client = new WebSocket(`ws://127.0.0.1:${TEST_PORT}`, {
       origin: REAL_EXTENSION_ORIGIN,
     });
+    openClients.push(client);
     client.on("open", () => resolve(client));
     client.on("error", reject);
   });
@@ -66,8 +71,32 @@ function waitForMessage(client: WebSocket): Promise<string> {
   });
 }
 
+// Act as the extension: call `respond` with each request, skipping keepalive pings.
+function onRequest(client: WebSocket, respond: (request: any) => void): void {
+  client.on("message", (data) => {
+    const raw = data.toString();
+    if (raw !== "ping") respond(JSON.parse(raw));
+  });
+}
+
+function nextRequest(client: WebSocket): Promise<any> {
+  return new Promise((resolve) => onRequest(client, resolve));
+}
+
+function reply(client: WebSocket, body: Record<string, unknown>): void {
+  client.send(JSON.stringify({ jsonrpc: "2.0", ...body }));
+}
+
+function waitForClose(client: WebSocket): Promise<{ code: number; reason: string }> {
+  return new Promise((resolve) => {
+    client.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+  });
+}
+
 describe("BridgeWebSocketServer", () => {
   let server: InstanceType<typeof BridgeWebSocketServer>;
+
+  const pendingCount = () => (server as any).pendingRequests.size;
 
   beforeEach(async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -78,6 +107,7 @@ describe("BridgeWebSocketServer", () => {
 
   afterEach(async () => {
     server.stop();
+    for (const client of openClients.splice(0)) client.terminate();
     vi.useRealTimers();
     await new Promise((r) => setTimeout(r, 50));
   });

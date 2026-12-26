@@ -183,5 +183,101 @@ describe("PendingRequests", () => {
         pending.rejectAll({ code: -1, message: "shutdown" });
       }).not.toThrow();
     });
+
+    it("ignores responses that arrive after the rejection", async () => {
+      const { request, promise } = pending.create("a");
+      const error = { code: -32001, message: "Extension disconnected" };
+      pending.rejectAll(error);
+
+      expect(pending.resolve(request.id, "late")).toBe(false);
+      await expect(promise).rejects.toEqual(error);
+    });
+
+    it("leaves a retry issued from a rejection handler pending", async () => {
+      const { promise } = pending.create("a");
+      const retried = promise.catch(() => pending.create("a-retry"));
+
+      pending.rejectAll({ code: -32001, message: "Extension disconnected" });
+      const retry = await retried;
+
+      expect(pending.size).toBe(1);
+      expect(pending.resolve(retry.request.id, "ok")).toBe(true);
+      await expect(retry.promise).resolves.toBe("ok");
+    });
+  });
+
+  describe("concurrency and races", () => {
+    it("matches out-of-order responses to their own requests", async () => {
+      const calls = Array.from({ length: 50 }, (_, i) => pending.create(`m${i}`));
+
+      calls.map((call, i) => ({ call, i })).reverse().forEach(({ call, i }) => {
+        expect(pending.resolve(call.request.id, i)).toBe(true);
+      });
+
+      await expect(Promise.all(calls.map((c) => c.promise))).resolves.toEqual(calls.map((_, i) => i));
+      expect(pending.size).toBe(0);
+    });
+
+    it("keeps the first outcome when an id is answered twice", async () => {
+      const { request, promise } = pending.create("a");
+
+      expect(pending.resolve(request.id, "first")).toBe(true);
+      expect(pending.reject(request.id, { code: -1, message: "second" })).toBe(false);
+
+      await expect(promise).resolves.toBe("first");
+    });
+
+    it("ignores a response that arrives after the timeout", async () => {
+      const { request, promise } = pending.create("a", undefined, 1000);
+      const outcome = promise.catch((e) => e);
+
+      vi.advanceTimersByTime(1000);
+
+      expect(pending.resolve(request.id, "late")).toBe(false);
+      expect(await outcome).toMatchObject({ code: -32000 });
+    });
+
+    it("times requests out independently", async () => {
+      const short = pending.create("short", undefined, 1000);
+      const long = pending.create("long", undefined, 5000);
+      const shortOutcome = short.promise.catch((e) => e);
+
+      vi.advanceTimersByTime(1000);
+
+      expect(await shortOutcome).toMatchObject({ code: -32000 });
+      expect(pending.size).toBe(1);
+      expect(pending.resolve(long.request.id, "ok")).toBe(true);
+      await expect(long.promise).resolves.toBe("ok");
+    });
+  });
+
+  describe("timers", () => {
+    it.each<[string, (p: PendingRequests, id: string) => void]>([
+      ["resolve", (p, id) => p.resolve(id, "ok")],
+      ["reject", (p, id) => p.reject(id, { code: -1, message: "fail" })],
+      ["rejectAll", (p) => p.rejectAll({ code: -1, message: "fail" })],
+      ["timeout", () => vi.advanceTimersByTime(30_000)],
+    ])("leaves no timer behind after %s", async (_name, settle) => {
+      const { request, promise } = pending.create("a");
+      const settled = promise.catch(() => {});
+      expect(vi.getTimerCount()).toBe(1);
+
+      settle(pending, request.id);
+      await settled;
+
+      expect(vi.getTimerCount()).toBe(0);
+      expect(pending.size).toBe(0);
+    });
+
+    it("does not fire immediately when the timeout exceeds setTimeout's 32-bit range", async () => {
+      const { request, promise } = pending.create("a", undefined, 1e12);
+      const outcome = promise.catch((e) => e);
+
+      vi.advanceTimersByTime(60_000);
+
+      expect(pending.size).toBe(1);
+      pending.resolve(request.id, "ok");
+      expect(await outcome).toBe("ok");
+    });
   });
 });

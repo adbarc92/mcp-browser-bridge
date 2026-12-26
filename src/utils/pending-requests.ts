@@ -1,5 +1,11 @@
 import { v4 as uuidv4 } from "uuid";
-import { ErrorCodes, DEFAULT_TIMEOUT_MS, type JsonRpcRequest, type JsonRpcError } from "../protocol.js";
+import {
+  ErrorCodes,
+  DEFAULT_TIMEOUT_MS,
+  MAX_TIMEOUT_MS,
+  type JsonRpcRequest,
+  type JsonRpcError,
+} from "../protocol.js";
 import { logger } from "./logger.js";
 
 interface PendingRequest {
@@ -32,7 +38,7 @@ export class PendingRequests {
           code: ErrorCodes.TIMEOUT,
           message: `Request timed out after ${timeoutMs}ms`,
         });
-      }, timeoutMs);
+      }, Math.min(timeoutMs, MAX_TIMEOUT_MS));
 
       this.pending.set(id, { resolve, reject, timer, method });
     });
